@@ -1,6 +1,29 @@
-import streamlit as st
+import hashlib
+import io
+
 import pandas as pd
-from predictor import predecir_y_comparar_modelos
+import streamlit as st
+
+from predictor import MESES, MODELOS, MODELOS_BASE, ResultadoPronostico, pronosticar
+
+AUTOMATICO = "Automático (mejor modelo por artículo)"
+
+
+@st.cache_data(show_spinner=False)
+def leer_excel(contenido: bytes) -> pd.DataFrame:
+    return pd.read_excel(io.BytesIO(contenido))
+
+
+def a_excel(hojas: dict[str, pd.DataFrame]) -> bytes:
+    buffer = io.BytesIO()
+    with pd.ExcelWriter(buffer, engine="openpyxl") as writer:
+        for nombre, df in hojas.items():
+            df.to_excel(writer, sheet_name=nombre[:31], index=False)
+    return buffer.getvalue()
+
+
+def pct(x) -> str:
+    return "—" if pd.isna(x) else f"{x:.1%}"
 
 
 def main():
@@ -8,185 +31,123 @@ def main():
     st.title("📈 Pronóstico Inteligente de Ventas")
 
     with st.expander("📝 Instrucciones de uso"):
-        st.markdown("""
-        Bienvenido a la aplicación de **Predicción Inteligente de Ventas**.
+        st.markdown(f"""
+        1. **Carga un Excel** con columnas `Artículo`, `Año` y una columna por mes (`Enero` … `Diciembre`).
+           El último año puede estar incompleto: se pronostican los meses que faltan y el año siguiente.
+        2. Presiona **Analizar y pronosticar**. Cada modelo se valida con un *backtest* de hasta 3 años
+           (entrena con el pasado y pronostica 12 meses que ya conocemos) y se elige, **por artículo**,
+           el de menor error (WAPE).
+        3. Los modelos finales se **reentrenan con todo el histórico** antes de pronosticar.
+        4. Descarga el resultado en Excel.
 
-        ### 🧭 Flujo de trabajo:
-        1. **Cargar histórico** (Paso 1).
-        2. **Presionar el botón verde "Analizar y Sugerir Modelo"** para que la aplicación determine el modelo más confiable  basándose en la validación interna (el **MAE** del último año histórico).
-        3. Revisar el **Modelo Recomendado** (Paso 3).
-        4. Seleccionar el modelo en el menú desplegable y presionar **"Calcular Pronóstico"** (Paso 4).
+        **Cómo leer las métricas**
+        - **WAPE**: error total / ventas totales. 10 % = el pronóstico se desvía 10 % del volumen real.
+        - **Sesgo**: positivo = sobrepronostica, negativo = subpronostica.
+        - **MASE** < 1: el modelo le gana a "repetir el mismo mes del año anterior".
+        - Los modelos **{' / '.join(MODELOS_BASE)}** son referencias simples: si un modelo sofisticado no les
+          gana, no se recomienda.
         """)
 
-    # ventas_reales_2024 se mantiene como None
-    df_historico = None
+    st.sidebar.header("Opciones")
+    archivo = st.sidebar.file_uploader("📂 1. Cargar histórico de ventas", type=["xlsx", "xls"])
+    modelos_sel = st.sidebar.multiselect("Modelos a evaluar", list(MODELOS), default=list(MODELOS),
+                                         help="Quitar Prophet acelera mucho el análisis con muchos artículos.")
 
-    # Inicialización de st.session_state
-    if 'metricas' not in st.session_state:
-        st.session_state.metricas = {}
-    if 'df_historico_cargado' not in st.session_state:
-        st.session_state.df_historico_cargado = False
+    if not archivo:
+        st.info("Carga un archivo para comenzar.")
+        return
 
-    st.sidebar.header("Opciones de Modelo")
+    contenido = archivo.getvalue()
+    huella = hashlib.sha256(contenido).hexdigest()
+    # Si cambia el archivo, se descartan los resultados anteriores.
+    if st.session_state.get("huella") != huella:
+        st.session_state.huella = huella
+        st.session_state.pop("resultado", None)
 
-    # Selección del modelo para el pronóstico final (Paso 4)
-    modelo_elegido = st.sidebar.selectbox(
-        "🧠 Selecciona el modelo de predicción:",
-        ["Random Forest", "Linear Regression", "XGBoost", "Prophet", "SARIMA"]
+    try:
+        df = leer_excel(contenido)
+    except Exception as e:  # noqa: BLE001
+        st.error(f"❌ No se pudo leer el archivo: {e}")
+        return
+
+    with st.expander("📂 Datos cargados", expanded="resultado" not in st.session_state):
+        st.dataframe(df, use_container_width=True)
+
+    if st.button("🚀 2. Analizar y pronosticar", type="primary", disabled=not modelos_sel):
+        barra = st.progress(0.0)
+        try:
+            st.session_state.resultado = pronosticar(df, modelos_sel,
+                                                     progreso=lambda f, t: barra.progress(f, text=t))
+            st.session_state.modelos_usados = list(modelos_sel)
+        except ValueError as e:
+            st.error(str(e))
+        except Exception as e:  # noqa: BLE001
+            st.error(f"Error inesperado durante el análisis: {e}")
+        finally:
+            barra.empty()
+
+    r: ResultadoPronostico | None = st.session_state.get("resultado")
+    if r is None:
+        return
+    if st.session_state.get("modelos_usados") != modelos_sel:
+        st.warning("Cambiaste los modelos a evaluar; presiona **Analizar y pronosticar** de nuevo para aplicarlos.")
+
+    if r.advertencias:
+        with st.expander(f"⚠️ {len(r.advertencias)} advertencia(s) sobre los datos", expanded=True):
+            for a in r.advertencias:
+                st.write(a)
+
+    # --- Resumen por artículo ---
+    st.subheader(f"🔍 3. Modelo recomendado por artículo (pronóstico hasta dic-{r.año_objetivo})")
+    filas = []
+    for articulo, modelo in r.recomendado.items():
+        met = r.metricas[r.metricas["articulo"] == articulo].set_index("modelo")
+        fila = {"Artículo": articulo, "Modelo recomendado": modelo}
+        if modelo in met.index:
+            m = met.loc[modelo]
+            base = met.loc[met.index.intersection(MODELOS_BASE), "wape"].min()
+            fila.update({"WAPE": pct(m["wape"]), "Sesgo": pct(m["sesgo"]),
+                         "MASE": "—" if pd.isna(m["mase"]) else f"{m['mase']:.2f}",
+                         "WAPE mejor referencia": pct(base), "Años validados": int(m["cortes"])})
+        filas.append(fila)
+    st.dataframe(pd.DataFrame(filas), use_container_width=True, hide_index=True)
+
+    # --- Pronóstico ---
+    st.subheader("📊 4. Pronóstico")
+    disponibles = [AUTOMATICO] + sorted(r.pronosticos["modelo"].unique(), key=list(MODELOS).index)
+    eleccion = st.selectbox("Modelo a usar", disponibles)
+    pron = (r.pronostico_recomendado() if eleccion == AUTOMATICO
+            else r.pronosticos[r.pronosticos["modelo"] == eleccion])
+    ancho = ResultadoPronostico.a_formato_ancho(pron)
+
+    vista = ancho.copy()
+    for c in MESES + ["total_anual"]:
+        if c in vista.columns:
+            vista[c] = vista[c].map(lambda v: "" if pd.isna(v) else f"{v:,.0f}")
+    st.dataframe(vista, use_container_width=True, hide_index=True)
+
+    st.download_button(
+        "⬇️ Descargar Excel",
+        data=a_excel({"Pronostico": ancho,
+                      "Metricas_backtest": r.metricas,
+                      "Pronostico_todos_modelos": ResultadoPronostico.a_formato_ancho(r.pronosticos)}),
+        file_name=f"pronostico_{r.año_objetivo}.xlsx",
+        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
     )
 
-    # --- PASO 1: CARGAR HISTÓRICO ---
-    archivo_historico = st.sidebar.file_uploader("📂 1. Cargar archivo histórico de ventas", type=["xlsx", "xls"])
+    # --- Detalle por artículo ---
+    st.subheader("🔎 Detalle por artículo")
+    articulo = st.selectbox("Artículo", list(r.recomendado))
+    hist = r.historico[r.historico["articulo"] == articulo].set_index("fecha")["ventas"].rename("Histórico")
+    p = pron[pron["articulo"] == articulo].set_index("fecha")["pronostico"].rename("Pronóstico")
+    st.line_chart(pd.concat([hist, p], axis=1))
 
-    if archivo_historico:
-        try:
-            df_historico = pd.read_excel(archivo_historico)
-
-            # Normalización de nombres de columnas
-            df_historico.columns = [
-                col.lower().replace(' ', '_').replace('á', 'a').replace('é', 'e').replace('í', 'i').replace('ó',
-                                                                                                            'o').replace(
-                    'ú', 'u') for col in df_historico.columns]
-            if 'artículo' in df_historico.columns:
-                df_historico = df_historico.rename(columns={'artículo': 'articulo'})
-
-            columnas_mensuales = ["enero", "febrero", "marzo", "abril", "mayo", "junio",
-                                  "julio", "agosto", "septiembre", "octubre", "noviembre", "diciembre"]
-            columnas_mensuales = [col for col in columnas_mensuales if col in df_historico.columns]
-            df_historico["Total Anual"] = df_historico[columnas_mensuales].sum(axis=1)
-
-            st.subheader("📂 Datos históricos cargados con Total Anual")
-            columnas_numericas = df_historico.select_dtypes(include=["int", "float"]).columns
-            formato_columnas = {col: "{:.0f}" for col in columnas_numericas}
-            st.dataframe(df_historico.style.format(formato_columnas))
-
-            # Lógica para refrescar y limpiar las métricas al cargar un nuevo archivo
-            if not st.session_state.df_historico_cargado:
-                st.session_state.df_historico_cargado = True
-                st.session_state.metricas = {}
-                # --- CORRECCIÓN: Usar st.rerun() en lugar de st.experimental_rerun() ---
-                st.rerun()
-
-        except Exception as e:
-            st.error(f"❌ Error al cargar el archivo histórico: {e}")
-            df_historico = None
-            st.session_state.df_historico_cargado = False
-
-    # --- PASO 2: ANALIZAR Y SUGERIR MODELO (BOTÓN PRINCIPAL) ---
-    st.markdown("---")
-    if df_historico is not None:
-
-        if st.button("🚀 2. Analizar y Sugerir Modelo Más Confiable"):
-            with st.spinner('Analizando y ejecutando validación cruzada...'):
-                try:
-                    # Se llama a la función con 'None' para el parámetro df_reales
-                    _, _, _, _, _, metricas = predecir_y_comparar_modelos(df_historico, None)
-                    st.session_state.metricas = metricas
-
-                    if metricas:
-                        st.success("✅ Análisis de Modelos Completado. Vaya al Paso 3 para ver las métricas.")
-
-                except ValueError as e:
-                    st.error(str(e))
-                except Exception as e:
-                    st.error(f"Se produjo un error durante la comparación de modelos: {e}")
-
-        # --- PASO 3: VISUALIZACIÓN DE MÉTRICAS Y SUGERENCIA ---
-        metricas = st.session_state.metricas
-
-        if metricas:
-            st.subheader("🔍 3. Resultados de la Validación Histórica")
-
-            # Obtener el año de validación
-            año_validacion = metricas[list(metricas.keys())[0]].get('año_validacion', 'último año histórico')
-            st.markdown(
-                f"**Métricas calculadas al pronosticar el año {año_validacion}** (Modelo entrenado con datos anteriores).")
-
-            for articulo in metricas:
-                m = metricas[articulo]
-                mae_sarima_display = m.get('mae_sarima', 'N/A')
-
-                st.markdown(f"---")
-                st.markdown(f"### Artículo: **{articulo}**")
-
-                # Tabla de MAE para comparación
-                mae_data = {
-                    'Modelo': ['Linear Regression', 'Random Forest', 'XGBoost', 'Prophet', 'SARIMA'],
-                    f'MAE vs. {año_validacion}': [m['mae_lr'], m['mae_rf'], m['mae_xgb'], m['mae_prophet'],
-                                                  mae_sarima_display]
-                }
-                df_mae = pd.DataFrame(mae_data).set_index('Modelo')
-                st.dataframe(df_mae)
-
-                # Destacamos la recomendación
-                st.markdown(
-                    f"## ⭐ Modelo Recomendado para {df_historico['año'].max() + 1}: **{m['modelo_recomendado']}**")
-                st.info(
-                    f"Ahora, seleccione **{m['modelo_recomendado']}** en el menú desplegable (en la barra lateral) y presione '4. Calcular Pronóstico'.")
-
-    # --- PASO 4: CALCULAR PRONÓSTICO (BOTÓN LATERAL) ---
-    st.sidebar.markdown("---")
-    if st.sidebar.button("⚙️ 4. Calcular Pronóstico"):
-        if df_historico is None:
-            st.warning("⚠️ Primero debes cargar los datos históricos.")
-        else:
-            try:
-                # Re-ejecutamos la predicción (se pasa None para df_reales)
-                resultados_lr, resultados_rf, resultados_xgb, resultados_prophet, resultados_sarima, metricas = predecir_y_comparar_modelos(
-                    df_historico, None)
-
-                # Selección del modelo elegido
-                if modelo_elegido == "Random Forest":
-                    resultados = resultados_rf
-                    mae_key = 'mae_rf'
-                elif modelo_elegido == "Linear Regression":
-                    resultados = resultados_lr
-                    mae_key = 'mae_lr'
-                elif modelo_elegido == "XGBoost":
-                    resultados = resultados_xgb
-                    mae_key = 'mae_xgb'
-                elif modelo_elegido == "Prophet":
-                    resultados = resultados_prophet
-                    mae_key = 'mae_prophet'
-                elif modelo_elegido == "SARIMA":
-                    resultados = resultados_sarima
-                    mae_key = 'mae_sarima'
-                else:
-                    st.error("❌ Modelo de predicción no válido.")
-                    return
-
-                st.success(f"✅ Pronóstico generado usando: {modelo_elegido}")
-                año_a_predecir = df_historico['año'].max() + 1
-
-                for articulo, pred in resultados.items():
-                    st.write(f"---")
-                    st.write(f"### Artículo: {articulo}")
-
-                    pred_df = pd.DataFrame([pred])
-                    pred_df.index = [f"Pronóstico {año_a_predecir}"]
-
-                    columnas_mensuales = ["enero", "febrero", "marzo", "abril", "mayo", "junio",
-                                          "julio", "agosto", "septiembre", "octubre", "noviembre", "diciembre"]
-
-                    pred_df = pred_df[columnas_mensuales]
-                    pred_df["Total Anual"] = pred_df[columnas_mensuales].sum(axis=1)
-
-                    st.write("#### Predicción por Mes (columnas):")
-                    st.dataframe(pred_df.style.format("{:.0f}"))
-
-                    if articulo in metricas:
-                        mae_val = metricas[articulo].get(mae_key, 'N/A')
-                        año_validacion = metricas[articulo].get('año_validacion', 'último año histórico')
-                        st.write(
-                            f"**MAE (Error Absoluto Medio) del modelo '{modelo_elegido}' al validar {año_validacion}:** `{mae_val}`"
-                        )
-                        st.write(f"**Modelo Sugerido:** `{metricas[articulo].get('modelo_recomendado', 'N/A')}`")
-
-
-            except ValueError as e:
-                st.error(str(e))
-            except Exception as e:
-                st.error(f"Se produjo un error al calcular el pronóstico: {e}")
+    met = r.metricas[r.metricas["articulo"] == articulo].drop(columns="articulo")
+    if not met.empty:
+        st.markdown("**Backtest de todos los modelos** (ordenados del mejor al peor)")
+        st.dataframe(met.style.format({"wape": "{:.1%}", "sesgo": "{:+.1%}", "mae": "{:,.1f}", "mase": "{:.2f}"},
+                                      na_rep="—"),
+                     use_container_width=True, hide_index=True)
 
 
 if __name__ == "__main__":
