@@ -13,6 +13,23 @@ streamlit run ui_streamlit.py
 Formato del Excel: columnas `Artículo`, `Año` y `Enero` … `Diciembre` (una fila por artículo y año).
 El último año puede estar incompleto.
 
+## Convertir datos de otras fuentes
+
+`convertir_a_formato.py` transforma un CSV o Excel al formato de la app (suma por mes,
+detecta columnas y descarta meses incompletos de datos diarios):
+
+```bash
+python convertir_a_formato.py ventas.csv                       # detecta columnas solo
+python convertir_a_formato.py superstore.csv --salida super.xlsx
+python convertir_a_formato.py train.csv --top 10                # 10 artículos con más ventas
+python convertir_a_formato.py fred.csv --nombres MRTSSM448USN=Ropa
+python convertir_a_formato.py datos.csv --fecha "Fecha venta" --articulo SKU --ventas Unidades --dayfirst
+```
+
+Acepta formato **largo** (fecha, artículo, ventas; p. ej. Kaggle Superstore o Store Item Demand)
+y **ancho** (fecha + una columna por artículo; p. ej. FRED o *Australian Wines*).
+`python convertir_a_formato.py -h` muestra todas las opciones.
+
 ## Cómo funciona
 
 1. **Limpieza** (`preparar_datos`): normaliza encabezados, suma duplicados artículo-año, ordena
