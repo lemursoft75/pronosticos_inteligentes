@@ -64,3 +64,28 @@ def test_cli_y_la_salida_alimenta_al_pronosticador(tmp_path):
     convertido = pd.read_excel(tmp_path / 'vinos_app.xlsx')
     r = pronosticar(convertido, ['Naive estacional', 'Holt-Winters (ETS)'])
     assert set(r.recomendado) == {'Red', 'Rose'} and r.año_objetivo == 2024
+
+
+def test_repara_fechas_invertidas_por_excel_en_español():
+    """CSV de EE. UU. (mes/día) abierto en Excel en español: las fechas con día <= 12 quedan
+    como fechas con mes y día invertidos; el resto queda como texto."""
+    import datetime as dt
+    reales = pd.to_datetime(['2016-11-08', '2016-06-16', '2015-10-11', '2014-06-14'])
+    columna = [dt.datetime(d.year, d.day, d.month) if d.day <= 12 else f'{d.month}/{d.day}/{d.year}'
+               for d in reales]
+    from convertir_a_formato import parsear_fechas
+    fechas, aviso = parsear_fechas(pd.Series(columna, dtype=object))
+    assert list(fechas) == list(reales)
+    assert 'mes/día' in aviso
+
+
+def test_detecta_columnas_superstore():
+    from convertir_a_formato import detectar_columnas
+    df = pd.DataFrame(columns=['Row ID', 'Order Date', 'Category', 'Sub-Category', 'Sales', 'Quantity'])
+    assert detectar_columnas(df) == {'fecha': 'Order Date', 'articulo': 'Sub-Category', 'ventas': 'Sales'}
+
+
+def test_meses_borde_con_pocos_dias_sin_venta_se_conservan():
+    fechas = pd.date_range('2021-01-03', '2022-12-30', freq='D')
+    out, _ = a_formato_app(pd.DataFrame({'fecha': fechas, 'producto': 'A', 'ventas': 1}))
+    assert out.iloc[0]['Enero'] == 29 and out.iloc[1]['Diciembre'] == 30

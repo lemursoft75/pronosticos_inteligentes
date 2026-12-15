@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import argparse
 import sys
+from datetime import datetime
 from pathlib import Path
 
 import pandas as pd
@@ -32,7 +33,7 @@ from predictor import MESES, _normalizar_nombre
 CANDIDATOS_FECHA = ['fecha', 'date', 'ds', 'observation_date', 'order_date', 'fecha_pedido',
                     'fecha_venta', 'invoicedate', 'month', 'mes', 'periodo', 'period']
 CANDIDATOS_ARTICULO = ['articulo', 'producto', 'product', 'item', 'sku', 'codigo', 'stockcode',
-                       'sub_category', 'subcategoria', 'category', 'categoria', 'product_name', 'description']
+                       'sub_category', 'sub-category', 'subcategoria', 'category', 'categoria', 'product_name', 'description']
 CANDIDATOS_VENTAS = ['ventas', 'sales', 'venta', 'cantidad', 'quantity', 'unidades', 'units',
                      'importe', 'monto', 'amount', 'total', 'y', 'value', 'valor']
 
@@ -61,6 +62,49 @@ def _buscar(columnas: dict[str, str], candidatos: list[str], explicito: str | No
     return None
 
 
+_PATRON_FECHA_TEXTO = r'^\s*(\d{1,2})[/-](\d{1,2})[/-](\d{4})'
+
+
+def parsear_fechas(col: pd.Series, dayfirst: bool = False) -> tuple[pd.Series, str | None]:
+    """Convierte a fechas y repara el caso típico de Excel con configuración regional distinta.
+
+    Si un CSV con fechas mes/día (EE. UU.) se abre en Excel en español, las fechas con
+    día <= 12 se convierten en fechas con mes y día INVERTIDOS, y el resto queda como texto.
+    Si la columna mezcla fechas reales con texto tipo 6/16/2016, el texto revela el orden
+    original: se interpreta con ese orden y a las fechas reales se les intercambia mes y día.
+    """
+    es_fecha = col.map(lambda v: isinstance(v, (pd.Timestamp, datetime)))
+    texto = col[~es_fecha & col.notna()].astype(str)
+    partes = texto.str.extract(_PATRON_FECHA_TEXTO).dropna().astype(int)
+    if es_fecha.any() and len(partes) and len(partes) >= 0.9 * len(texto):
+        if (partes[1] > 12).any() and not (partes[0] > 12).any():
+            orden_dia_primero = False      # texto en formato mes/día
+        elif (partes[0] > 12).any() and not (partes[1] > 12).any():
+            orden_dia_primero = True       # texto en formato día/mes
+        else:
+            orden_dia_primero = None
+        if orden_dia_primero is not None:
+            reales = pd.to_datetime(col[es_fecha])
+            corregidas = pd.to_datetime(dict(year=reales.dt.year, month=reales.dt.day, day=reales.dt.month))
+            de_texto = pd.to_datetime(texto, errors='coerce', format='%d/%m/%Y' if orden_dia_primero else '%m/%d/%Y')
+            fechas = pd.concat([corregidas, de_texto]).reindex(col.index)
+            formato = 'día/mes' if orden_dia_primero else 'mes/día'
+            return fechas, (f"Fechas reparadas: el archivo venía en formato {formato} y Excel invirtió mes y día "
+                            f"en {int(es_fecha.sum())} de ellas. Se corrigieron.")
+    if es_fecha.all():
+        return pd.to_datetime(col), None
+    return pd.to_datetime(col.astype(str).where(col.notna()), errors='coerce', dayfirst=dayfirst,
+                          format='mixed'), None
+
+
+def detectar_columnas(df: pd.DataFrame) -> dict[str, str | None]:
+    """Columnas probables de fecha, artículo y ventas (nombres originales)."""
+    columnas = {_normalizar_nombre(c): c for c in df.columns}
+    return {'fecha': _buscar(columnas, CANDIDATOS_FECHA, None, 'fecha'),
+            'articulo': _buscar(columnas, CANDIDATOS_ARTICULO, None, 'artículo'),
+            'ventas': _buscar(columnas, CANDIDATOS_VENTAS, None, 'ventas')}
+
+
 def a_formato_app(df: pd.DataFrame, fecha: str | None = None, articulo: str | None = None,
                   ventas: str | None = None, dayfirst: bool = False, top: int | None = None,
                   nombres: dict[str, str] | None = None,
@@ -75,7 +119,9 @@ def a_formato_app(df: pd.DataFrame, fecha: str | None = None, articulo: str | No
     col_art = _buscar(columnas, CANDIDATOS_ARTICULO, articulo, 'artículo')
     col_ventas = _buscar(columnas, CANDIDATOS_VENTAS, ventas, 'ventas')
 
-    fechas = pd.to_datetime(df[col_fecha], errors='coerce', dayfirst=dayfirst)
+    fechas, aviso_fechas = parsear_fechas(df[col_fecha], dayfirst)
+    if aviso_fechas:
+        avisos.append(aviso_fechas)
     if fechas.isna().all():
         raise ValueError(f"La columna '{col_fecha}' no contiene fechas reconocibles.")
     if fechas.isna().any():
@@ -106,9 +152,10 @@ def a_formato_app(df: pd.DataFrame, fecha: str | None = None, articulo: str | No
         if (dias['nunique'] > 1).any():
             descartar = []
             primero, ultimo = dias.index.min(), dias.index.max()
-            if dias.loc[primero, 'min'].day > 1:
+            tolerancia = 7  # días sin ventas al borde de un mes que se aceptan como mes completo
+            if dias.loc[primero, 'min'].day > 1 + tolerancia:
                 descartar.append(primero)
-            if dias.loc[ultimo, 'max'].day < dias.loc[ultimo, 'max'].days_in_month:
+            if dias.loc[ultimo, 'max'].day < dias.loc[ultimo, 'max'].days_in_month - tolerancia:
                 descartar.append(ultimo)
             if descartar:
                 avisos.append('Mes(es) incompletos descartados: ' + ', '.join(str(m) for m in descartar)
